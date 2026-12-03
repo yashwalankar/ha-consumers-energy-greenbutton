@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -21,7 +21,7 @@ try:  # HA 2025.4+
     from homeassistant.components.recorder.models import StatisticMeanType
 except ImportError:  # pragma: no cover - older HA
     StatisticMeanType = None
-from homeassistant.const import UnitOfEnergy
+from homeassistant.const import UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -31,8 +31,10 @@ from .const import (
     DOMAIN,
     STAT_ELECTRICITY_ENERGY,
     STAT_ELECTRICITY_COST,
+    STAT_GAS_COST,
+    STAT_GAS_VOLUME,
 )
-from .api import IntervalReading
+from .api import GasBill, IntervalReading
 from .coordinator import ConsumersEnergyCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -50,6 +52,11 @@ async def async_setup_entry(
         ConsumersEnergyReadingCountSensor(coordinator, entry),
         ConsumersEnergyLastUpdatedSensor(coordinator, entry),
     ]
+    if coordinator.gas_meter_uids:
+        entities += [
+            ConsumersEnergyGasLastBillUsageSensor(coordinator, entry),
+            ConsumersEnergyGasLastBillCostSensor(coordinator, entry),
+        ]
     async_add_entities(entities)
 
     # Serialize injections: get_last_statistics reads the DB, so two
@@ -103,6 +110,53 @@ def _hourly_buckets(
     return [(hour, b[0], b[1]) for hour, b in ordered]
 
 
+def _gas_daily(
+    bills: list[GasBill],
+) -> list[tuple[datetime, float, float | None]]:
+    """Spread each monthly gas bill evenly over the days it covers.
+
+    Returns (chunk_start, ft3, cost_or_None) sorted by time, one entry per
+    24h chunk starting at the bill's start hour, so the Energy Dashboard
+    shows a daily average instead of one spike per month. Bills from
+    multiple gas meters that share a chunk are summed.
+    """
+    chunks: dict[datetime, list] = {}
+    for bill in bills:
+        start = bill.start.astimezone(timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+        end = bill.end.astimezone(timezone.utc)
+        total = (end - start).total_seconds()
+        if total <= 0:
+            continue
+        t = start
+        while t < end:
+            nxt = min(t + timedelta(days=1), end)
+            frac = (nxt - t).total_seconds() / total
+            c = chunks.setdefault(t, [0.0, None])
+            c[0] += bill.volume_ft3 * frac
+            if bill.cost_usd is not None:
+                c[1] = (c[1] or 0.0) + bill.cost_usd * frac
+            t = nxt
+    return [(t, c[0], c[1]) for t, c in sorted(chunks.items())]
+
+
+def _build_series(
+    rows: list[tuple[datetime, float | None]],
+    last_sum: float,
+    last_dt: datetime | None,
+) -> list[StatisticData]:
+    """Turn (start, value) rows into cumulative StatisticData after last_dt."""
+    stats: list[StatisticData] = []
+    running = last_sum
+    for start, value in rows:
+        if value is None or (last_dt is not None and start <= last_dt):
+            continue
+        running += value
+        stats.append(StatisticData(start=start, sum=running, state=value))
+    return stats
+
+
 async def _last_stat(
     hass: HomeAssistant, statistic_id: str
 ) -> tuple[float, datetime | None]:
@@ -142,63 +196,63 @@ async def _inject_statistics(
     hass: HomeAssistant,
     coordinator: ConsumersEnergyCoordinator,
 ) -> None:
-    """Inject Green Button readings into HA statistics for Energy Dashboard."""
-    readings = coordinator.latest_readings
-    if not readings:
-        return
+    """Inject readings and gas bills into HA statistics for Energy Dashboard.
 
-    hourly = _hourly_buckets(readings)
+    Each series is append-only: we look up the last stored hour and sum,
+    then add only newer rows, continuing the cumulative sum (the Energy
+    Dashboard computes usage/cost per period as the difference of sums).
+    """
+    hourly = _hourly_buckets(coordinator.latest_readings)
+    gas = _gas_daily(coordinator.gas_bills)
 
-    # Find the last statistic already inserted for each series so we only
-    # append, and continue each cumulative sum from where it left off.
-    energy_sum, energy_last_dt = await _last_stat(hass, STAT_ELECTRICITY_ENERGY)
-    cost_sum, cost_last_dt = await _last_stat(hass, STAT_ELECTRICITY_COST)
+    series = [
+        (
+            "Consumers Energy Electricity",
+            STAT_ELECTRICITY_ENERGY,
+            UnitOfEnergy.KILO_WATT_HOUR,
+            "energy",
+            [(t, kwh) for t, kwh, _ in hourly],
+        ),
+        (
+            "Consumers Energy Electricity Cost",
+            STAT_ELECTRICITY_COST,
+            "USD",
+            None,
+            [(t, cost) for t, _, cost in hourly],
+        ),
+        (
+            "Consumers Energy Gas",
+            STAT_GAS_VOLUME,
+            UnitOfVolume.CUBIC_FEET,
+            "volume",
+            [(t, ft3) for t, ft3, _ in gas],
+        ),
+        (
+            "Consumers Energy Gas Cost",
+            STAT_GAS_COST,
+            "USD",
+            None,
+            [(t, cost) for t, _, cost in gas],
+        ),
+    ]
 
-    energy_stats: list[StatisticData] = []
-    cost_stats: list[StatisticData] = []
-
-    for hour, kwh, cost in hourly:
-        if energy_last_dt is None or hour > energy_last_dt:
-            energy_sum += kwh
-            energy_stats.append(StatisticData(start=hour, sum=energy_sum, state=kwh))
-
-        if cost is not None and (cost_last_dt is None or hour > cost_last_dt):
-            # sum must be cumulative for the Energy Dashboard, which
-            # computes per-period cost as the difference between sums.
-            cost_sum += cost
-            cost_stats.append(StatisticData(start=hour, sum=cost_sum, state=cost))
-
-    if not energy_stats and not cost_stats:
-        _LOGGER.debug("No new readings to inject into statistics")
-        return
-
-    if energy_stats:
-        _LOGGER.info(
-            "Injecting %d new hourly energy statistics into recorder",
-            len(energy_stats),
-        )
+    added = False
+    for name, statistic_id, unit, unit_class, rows in series:
+        if not any(v is not None for _, v in rows):
+            continue
+        last_sum, last_dt = await _last_stat(hass, statistic_id)
+        stats = _build_series(rows, last_sum, last_dt)
+        if not stats:
+            continue
+        _LOGGER.info("Injecting %d new rows into %s", len(stats), statistic_id)
         async_add_external_statistics(
-            hass,
-            _metadata(
-                "Consumers Energy Electricity",
-                STAT_ELECTRICITY_ENERGY,
-                UnitOfEnergy.KILO_WATT_HOUR,
-                "energy",
-            ),
-            energy_stats,
+            hass, _metadata(name, statistic_id, unit, unit_class), stats
         )
+        added = True
 
-    if cost_stats:
-        async_add_external_statistics(
-            hass,
-            _metadata(
-                "Consumers Energy Electricity Cost",
-                STAT_ELECTRICITY_COST,
-                "USD",
-                None,
-            ),
-            cost_stats,
-        )
+    if not added:
+        _LOGGER.debug("No new statistics to inject")
+        return
 
     # Wait for the recorder to commit so the next run's get_last_statistics
     # sees these rows instead of re-adding them on top of a stale sum.
@@ -263,3 +317,62 @@ class ConsumersEnergyLastUpdatedSensor(ConsumersEnergyBaseSensor):
 def coordinator_readings(coordinator: ConsumersEnergyCoordinator):
     """Helper to safely get readings from coordinator."""
     return coordinator.latest_readings or []
+
+
+def _last_gas_bill(coordinator: ConsumersEnergyCoordinator) -> GasBill | None:
+    return coordinator.gas_bills[-1] if coordinator.gas_bills else None
+
+
+def _gas_bill_attrs(bill: GasBill | None) -> dict | None:
+    if bill is None:
+        return None
+    return {
+        "billing_start": bill.start.isoformat(),
+        "billing_end": bill.end.isoformat(),
+        "billed_volume": bill.raw_volume,
+        "billed_unit": bill.raw_unit,
+    }
+
+
+class ConsumersEnergyGasLastBillUsageSensor(ConsumersEnergyBaseSensor):
+    """Gas usage on the most recent bill, in cubic feet."""
+
+    _attr_name = "Consumers Energy Gas Last Bill Usage"
+    _attr_icon = "mdi:fire"
+    _attr_device_class = SensorDeviceClass.GAS
+    _attr_native_unit_of_measurement = UnitOfVolume.CUBIC_FEET
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self._entry.entry_id}_gas_last_bill_usage"
+
+    @property
+    def native_value(self) -> float | None:
+        bill = _last_gas_bill(self.coordinator)
+        return round(bill.volume_ft3, 2) if bill else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        return _gas_bill_attrs(_last_gas_bill(self.coordinator))
+
+
+class ConsumersEnergyGasLastBillCostSensor(ConsumersEnergyBaseSensor):
+    """Total cost of the most recent gas bill."""
+
+    _attr_name = "Consumers Energy Gas Last Bill Cost"
+    _attr_icon = "mdi:cash"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = "USD"
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self._entry.entry_id}_gas_last_bill_cost"
+
+    @property
+    def native_value(self) -> float | None:
+        bill = _last_gas_bill(self.coordinator)
+        return bill.cost_usd if bill else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        return _gas_bill_attrs(_last_gas_bill(self.coordinator))

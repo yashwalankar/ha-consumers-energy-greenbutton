@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import ConsumersEnergyAPI, IntervalReading, UtilityAPIError
+from .api import ConsumersEnergyAPI, GasBill, IntervalReading, UtilityAPIError
 from .const import DOMAIN, SCAN_INTERVAL_HOURS
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,6 +22,10 @@ class ConsumersEnergyCoordinator(DataUpdateCoordinator):
     - Subsequent runs: use lightweight JSON intervals API (last ~3 days)
     - Full XML re-fetch: only if JSON shows readings newer than last known
       reading by more than 7 days (indicates a large gap / data reset)
+
+    Gas meters have no interval data from Consumers Energy, only monthly
+    bills, so those are fetched from the bills endpoint on every update.
+    Interval fetches are skipped entirely when there's no electric meter.
     """
 
     def __init__(
@@ -29,13 +33,18 @@ class ConsumersEnergyCoordinator(DataUpdateCoordinator):
         hass: HomeAssistant,
         api_token: str,
         authorization_uid: str,
+        include_electric: bool = True,
+        include_gas: bool = False,
     ) -> None:
         self.authorization_uid = authorization_uid
+        self.include_electric = include_electric
+        self.include_gas = include_gas
         self._api = ConsumersEnergyAPI(
             api_token, async_get_clientsession(hass)
         )
         self.latest_readings: list[IntervalReading] = []
         self.meters: list[dict] = []
+        self.gas_bills: list[GasBill] = []
         self._full_fetch_done: bool = False
         self._last_reading_dt: datetime | None = None
 
@@ -52,7 +61,11 @@ class ConsumersEnergyCoordinator(DataUpdateCoordinator):
             # Always fetch meters (lightweight)
             self.meters = await self._api.get_meters(self.authorization_uid)
 
-            if not self._full_fetch_done:
+            if not self.has_electric:
+                _LOGGER.debug(
+                    "Consumers Energy: no electric meter, skipping interval fetch"
+                )
+            elif not self._full_fetch_done:
                 # First run — fetch full 2-year history via ESPI XML
                 _LOGGER.info(
                     "Consumers Energy: performing initial full XML fetch "
@@ -115,6 +128,15 @@ class ConsumersEnergyCoordinator(DataUpdateCoordinator):
                     if self.latest_readings:
                         self._last_reading_dt = self.latest_readings[-1].start
 
+            gas_uids = self.gas_meter_uids
+            if gas_uids:
+                self.gas_bills = await self._api.get_bills(gas_uids)
+                _LOGGER.debug(
+                    "Consumers Energy: %d gas bills loaded", len(self.gas_bills)
+                )
+            else:
+                self.gas_bills = []
+
             total_kwh = sum(r.value_kwh for r in self.latest_readings)
             total_cost = sum(
                 r.cost_usd
@@ -129,12 +151,34 @@ class ConsumersEnergyCoordinator(DataUpdateCoordinator):
                 "total_cost": total_cost,
                 "reading_count": len(self.latest_readings),
                 "last_reading": self._last_reading_dt,
+                "gas_bills": self.gas_bills,
             }
 
         except UtilityAPIError as err:
             raise UpdateFailed(f"UtilityAPI error: {err}") from err
         except Exception as err:
             raise UpdateFailed(f"Unexpected error: {err}") from err
+
+    @staticmethod
+    def _service_class(meter: dict) -> str | None:
+        return (meter.get("base") or {}).get("service_class")
+
+    @property
+    def gas_meter_uids(self) -> list[str]:
+        """UIDs of gas meters on this authorization (empty if gas is off)."""
+        if not self.include_gas:
+            return []
+        return [
+            str(m["uid"]) for m in self.meters if self._service_class(m) == "gas"
+        ]
+
+    @property
+    def has_electric(self) -> bool:
+        """True if electricity is enabled and any meter is electric.
+
+        Meters of unknown class count as electric, for safety.
+        """
+        return self.include_electric and any(self._service_class(m) != "gas" for m in self.meters)
 
     async def async_force_full_fetch(self) -> None:
         """Force a full XML re-fetch on next update cycle.

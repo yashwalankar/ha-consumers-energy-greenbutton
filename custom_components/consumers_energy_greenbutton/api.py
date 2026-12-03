@@ -14,6 +14,19 @@ UTILITYAPI_BASE = "https://utilityapi.com"
 ESPI_NS = "http://naesb.org/espi"
 ATOM_NS = "http://www.w3.org/2005/Atom"
 
+# Gas bill volume units (UtilityAPI bill_total_unit, lowercased) -> cubic feet
+GAS_UNIT_TO_FT3 = {
+    "mcf": 1000.0,
+    "ccf": 100.0,
+    "hcf": 100.0,
+    "cf": 1.0,
+    "ft3": 1.0,
+    "m3": 35.3146667,
+}
+
+# Safety cap on bill pagination (each page is up to `limit` bills)
+MAX_BILL_PAGES = 50
+
 # Multipliers to convert ESPI powerOfTenMultiplier to Wh
 POW10 = {-3: 0.001, -2: 0.01, -1: 0.1, 0: 1, 1: 10, 2: 100, 3: 1000}
 
@@ -132,6 +145,41 @@ class ConsumersEnergyAPI:
 
         return parse_espi_xml(xml_text)
 
+    async def get_bills(self, meter_uids: list[str]) -> list["GasBill"]:
+        """Fetch all bills for the given meters, following pagination.
+
+        Used for gas, where Consumers Energy provides only monthly bills
+        (no interval data) via Green Button.
+        """
+        bills: dict[str, GasBill] = {}
+        url: str | None = f"{UTILITYAPI_BASE}/api/v2/bills"
+        params: dict | None = {"meters": ",".join(meter_uids), "limit": 100}
+
+        for _ in range(MAX_BILL_PAGES):
+            if url is None:
+                break
+            async with self._session.get(
+                url, headers=self._headers, params=params, timeout=DEFAULT_TIMEOUT
+            ) as resp:
+                if resp.status != 200:
+                    raise UtilityAPIError(f"Bill fetch failed: {resp.status}")
+                data = await resp.json()
+
+            for raw in data.get("bills", []):
+                bill = GasBill.from_api(raw)
+                if bill is not None:
+                    # Keyed by bill UID so a repeated page can't double count
+                    bills[str(raw.get("uid"))] = bill
+
+            # "next" is a full URL with the query string already included.
+            # Only follow it on the UtilityAPI host so the token isn't sent
+            # anywhere else.
+            nxt = data.get("next")
+            url = nxt if nxt and nxt.startswith(f"{UTILITYAPI_BASE}/") else None
+            params = None
+
+        return sorted(bills.values(), key=lambda b: b.start)
+
     async def trigger_collection(self, meter_uids: list[str]) -> dict:
         """Trigger a fresh data collection from the utility for given meters.
 
@@ -179,6 +227,72 @@ class IntervalReading:
         return (
             f"IntervalReading(start={self.start}, "
             f"kwh={self.value_kwh:.4f}, cost={self.cost_usd})"
+        )
+
+
+class GasBill:
+    """A single monthly gas bill, with volume normalised to cubic feet."""
+
+    def __init__(
+        self,
+        meter_uid: str,
+        start: datetime,
+        end: datetime,
+        volume_ft3: float,
+        cost_usd: float | None,
+        raw_volume: float,
+        raw_unit: str,
+    ) -> None:
+        self.meter_uid = meter_uid
+        self.start = start
+        self.end = end
+        self.volume_ft3 = volume_ft3
+        self.cost_usd = cost_usd
+        self.raw_volume = raw_volume
+        self.raw_unit = raw_unit
+
+    @classmethod
+    def from_api(cls, raw: dict) -> "GasBill | None":
+        """Build from a UtilityAPI /bills entry; None if not a usable gas bill."""
+        base = raw.get("base") or {}
+        if base.get("service_class") != "gas":
+            return None
+        volume = base.get("bill_total_volume")
+        unit = (base.get("bill_total_unit") or "").strip().lower()
+        start_s = base.get("bill_start_date")
+        end_s = base.get("bill_end_date")
+        if volume is None or not start_s or not end_s:
+            return None
+        factor = GAS_UNIT_TO_FT3.get(unit)
+        if factor is None:
+            _LOGGER.warning(
+                "Skipping gas bill %s: unsupported unit %r", raw.get("uid"), unit
+            )
+            return None
+        try:
+            start = datetime.fromisoformat(start_s.replace("Z", "+00:00"))
+            end = datetime.fromisoformat(end_s.replace("Z", "+00:00"))
+            volume = float(volume)
+            cost = base.get("bill_total_cost")
+            cost = float(cost) if cost is not None else None
+        except (ValueError, TypeError):
+            return None
+        if end <= start:
+            return None
+        return cls(
+            meter_uid=str(raw.get("meter_uid", "")),
+            start=start,
+            end=end,
+            volume_ft3=volume * factor,
+            cost_usd=cost,
+            raw_volume=volume,
+            raw_unit=unit,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"GasBill({self.start:%Y-%m-%d}..{self.end:%Y-%m-%d}, "
+            f"{self.raw_volume} {self.raw_unit}, cost={self.cost_usd})"
         )
 
 

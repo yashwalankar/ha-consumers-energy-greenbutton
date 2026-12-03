@@ -9,25 +9,38 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_TOKEN
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import ConsumersEnergyAPI, UtilityAPIError
-from .const import DOMAIN, CONF_AUTHORIZATION_UID
+from .const import (
+    CONF_AUTHORIZATION_UID,
+    CONF_INCLUDE_ELECTRIC,
+    CONF_INCLUDE_GAS,
+    DEFAULT_INCLUDE_ELECTRIC,
+    DEFAULT_INCLUDE_GAS,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_TOKEN, description={"suggested_value": ""}): str,
+        vol.Optional(CONF_INCLUDE_ELECTRIC, default=DEFAULT_INCLUDE_ELECTRIC): bool,
+        vol.Optional(CONF_INCLUDE_GAS, default=DEFAULT_INCLUDE_GAS): bool,
     }
 )
 
-STEP_AUTH_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_AUTHORIZATION_UID): str,
-    }
-)
+
+def _services_schema(electric: bool, gas: bool) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Optional(CONF_INCLUDE_ELECTRIC, default=electric): bool,
+            vol.Optional(CONF_INCLUDE_GAS, default=gas): bool,
+        }
+    )
 
 
 class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -38,6 +51,15 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._api_token: str | None = None
         self._authorizations: list[dict] = []
+        self._services: dict[str, bool] = {}
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        """Allow changing which services are tracked after setup."""
+        return ConsumersEnergyOptionsFlow(config_entry.entry_id)
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -45,7 +67,17 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle the initial step — enter API token."""
         errors: dict[str, str] = {}
 
-        if user_input is not None:
+        if user_input is not None and not (
+            user_input.get(CONF_INCLUDE_ELECTRIC) or user_input.get(CONF_INCLUDE_GAS)
+        ):
+            errors["base"] = "no_service_selected"
+        elif user_input is not None:
+            self._services = {
+                CONF_INCLUDE_ELECTRIC: user_input.get(
+                    CONF_INCLUDE_ELECTRIC, DEFAULT_INCLUDE_ELECTRIC
+                ),
+                CONF_INCLUDE_GAS: user_input.get(CONF_INCLUDE_GAS, DEFAULT_INCLUDE_GAS),
+            }
             token = user_input[CONF_TOKEN].strip()
             session = async_get_clientsession(self.hass)
             api = ConsumersEnergyAPI(token, session)
@@ -75,7 +107,11 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=STEP_USER_DATA_SCHEMA,
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_USER_DATA_SCHEMA, user_input
+            )
+            if user_input
+            else STEP_USER_DATA_SCHEMA,
             errors=errors,
             description_placeholders={
                 "token_url": "https://utilityapi.com/dashboard"
@@ -126,4 +162,37 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_TOKEN: self._api_token,
                 CONF_AUTHORIZATION_UID: uid,
             },
+            options=dict(self._services),
+        )
+
+
+class ConsumersEnergyOptionsFlow(config_entries.OptionsFlow):
+    """Options: choose electricity and/or gas."""
+
+    def __init__(self, entry_id: str) -> None:
+        # Store only the ID: assigning self.config_entry is deprecated in
+        # newer HA, and it isn't set automatically in older HA.
+        self._entry_id = entry_id
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        errors: dict[str, str] = {}
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+
+        if user_input is not None:
+            if user_input.get(CONF_INCLUDE_ELECTRIC) or user_input.get(
+                CONF_INCLUDE_GAS
+            ):
+                return self.async_create_entry(title="", data=user_input)
+            errors["base"] = "no_service_selected"
+
+        current = entry.options if entry else {}
+        return self.async_show_form(
+            step_id="init",
+            data_schema=_services_schema(
+                current.get(CONF_INCLUDE_ELECTRIC, DEFAULT_INCLUDE_ELECTRIC),
+                current.get(CONF_INCLUDE_GAS, DEFAULT_INCLUDE_GAS),
+            ),
+            errors=errors,
         )

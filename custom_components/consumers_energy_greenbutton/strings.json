@@ -5,7 +5,12 @@
         "title": "Consumers Energy Green Button",
         "description": "Enter your UtilityAPI token from [utilityapi.com/dashboard]({token_url}). You can find it under Settings → API Tokens.",
         "data": {
-          "token": "API Token"
+          "token": "API Token",
+          "include_electric": "Electricity (hourly usage)",
+          "include_gas": "Gas (monthly bills)"
+        },
+        "data_description": {
+          "include_gas": "Consumers Energy only provides monthly bills for gas, so usage is spread evenly across each billing period."
         }
       },
       "select_auth": {
@@ -21,10 +26,29 @@
       "cannot_connect": "Cannot connect to UtilityAPI. Check your internet connection.",
       "no_authorizations": "No active Consumers Energy authorizations found. Make sure you've completed the Green Button authorization at greenbutton.consumersenergy.com.",
       "invalid_auth": "Invalid authorization selected.",
-      "unknown": "Unexpected error. Check the logs for details."
+      "unknown": "Unexpected error. Check the logs for details.",
+      "no_service_selected": "Select at least one of electricity or gas."
     },
     "abort": {
       "already_configured": "This authorization is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Consumers Energy Green Button",
+        "description": "Choose which services to track.",
+        "data": {
+          "include_electric": "Electricity (hourly usage)",
+          "include_gas": "Gas (monthly bills)"
+        },
+        "data_description": {
+          "include_gas": "Consumers Energy only provides monthly bills for gas, so usage is spread evenly across each billing period."
+        }
+      }
+    },
+    "error": {
+      "no_service_selected": "Select at least one of electricity or gas."
     }
   }
 }

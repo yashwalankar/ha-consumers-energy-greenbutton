@@ -33,7 +33,10 @@ A custom Home Assistant integration that pulls your Consumers Energy electricity
 1. Go to **Settings → Devices & Services → Add Integration**
 2. Search for **Consumers Energy Green Button**
 3. Enter your UtilityAPI API token
-4. Select your authorization if prompted
+4. Tick the services to track: **Electricity** (on by default) and/or **Gas** (off by default — tick it if you have Consumers Energy gas)
+5. Select your authorization if prompted
+
+To change the services later, go to **Settings → Devices & Services → Consumers Energy Green Button → Configure**.
 
 ## Energy Dashboard
 
@@ -41,6 +44,14 @@ After setup, go to **Settings → Dashboards → Energy** and:
 - Under **Electricity Grid**, click **Add consumption**
 - Select the statistic `consumers_energy_greenbutton:electricity_energy`
 - Optionally add `consumers_energy_greenbutton:electricity_cost` for cost tracking
+
+### Gas
+
+If your authorization includes a gas meter, add it under **Gas Consumption**:
+- Select the statistic `consumers_energy_greenbutton:gas_volume` (ft³)
+- Optionally add `consumers_energy_greenbutton:gas_cost` for cost tracking
+
+Consumers Energy provides **only monthly bills** for gas (no interval data), so each bill's usage and cost are spread evenly across the days in its billing period. Daily values are averages; monthly totals match your bill. Two sensors, *Gas Last Bill Usage* and *Gas Last Bill Cost*, show the most recent bill. Gas-only accounts are supported; the electricity interval fetch is skipped when there's no electric meter.
 
 > **Note:** Data has a ~48 hour delay from the utility. The Energy Dashboard will show historical data but not real-time usage. For real-time monitoring, pair this with a hardware energy monitor like the Emporia Vue 2 or Shelly Pro 3EM.
 

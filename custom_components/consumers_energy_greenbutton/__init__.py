@@ -12,7 +12,14 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 
 from .api import UtilityAPIError
-from .const import CONF_AUTHORIZATION_UID, DOMAIN
+from .const import (
+    CONF_AUTHORIZATION_UID,
+    CONF_INCLUDE_ELECTRIC,
+    CONF_INCLUDE_GAS,
+    DEFAULT_INCLUDE_ELECTRIC,
+    DEFAULT_INCLUDE_GAS,
+    DOMAIN,
+)
 from .coordinator import ConsumersEnergyCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,6 +37,10 @@ async def async_setup_entry(
         hass,
         api_token=entry.data[CONF_TOKEN],
         authorization_uid=entry.data[CONF_AUTHORIZATION_UID],
+        include_electric=entry.options.get(
+            CONF_INCLUDE_ELECTRIC, DEFAULT_INCLUDE_ELECTRIC
+        ),
+        include_gas=entry.options.get(CONF_INCLUDE_GAS, DEFAULT_INCLUDE_GAS),
     )
 
     await coordinator.async_config_entry_first_refresh()
@@ -37,6 +48,9 @@ async def async_setup_entry(
     entry.runtime_data = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Reload when the electricity/gas options change
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
 
     # Register service: refresh cached data (free)
     async def handle_refresh_data(call: ServiceCall) -> None:
@@ -92,6 +106,12 @@ async def async_setup_entry(
     )
 
     return True
+
+
+async def _async_reload_entry(
+    hass: HomeAssistant, entry: ConsumersEnergyConfigEntry
+) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(
