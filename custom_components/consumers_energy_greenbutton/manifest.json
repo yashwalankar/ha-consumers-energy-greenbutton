@@ -1,12 +1,17 @@
 {
   "domain": "consumers_energy_greenbutton",
   "name": "Consumers Energy Green Button",
-  "codeowners": ["@slewf0ot"],
+  "codeowners": [
+    "@slewf0ot"
+  ],
   "config_flow": true,
-  "dependencies": ["recorder"],
+  "dependencies": [
+    "recorder"
+  ],
   "documentation": "https://github.com/slewf0ot/ha-consumers-energy-greenbutton",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/slewf0ot/ha-consumers-energy-greenbutton/issues",
   "requirements": [],
-  "version": "1.0.4"
+  "single_config_entry": true,
+  "version": "1.0.5"
 }

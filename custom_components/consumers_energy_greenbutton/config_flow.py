@@ -61,7 +61,7 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     if len(auths) == 1:
                         # Only one authorization — skip selection step
                         auth = auths[0]
-                        return self._create_entry(auth)
+                        return await self._create_entry(auth)
 
                     return await self.async_step_select_auth()
 
@@ -100,7 +100,7 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 (a for a in self._authorizations if str(a["uid"]) == uid), None
             )
             if auth:
-                return self._create_entry(auth)
+                return await self._create_entry(auth)
             errors["base"] = "invalid_auth"
 
         return self.async_show_form(
@@ -113,9 +113,11 @@ class ConsumersEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    def _create_entry(self, auth: dict) -> FlowResult:
+    async def _create_entry(self, auth: dict) -> FlowResult:
         """Create the config entry."""
         uid = str(auth["uid"])
+        await self.async_set_unique_id(uid)
+        self._abort_if_unique_id_configured()
         customer = auth.get("customer_name", "Consumers Energy")
 
         return self.async_create_entry(

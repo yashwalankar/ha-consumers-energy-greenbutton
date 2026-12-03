@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from typing import TypeAlias
 
 import voluptuous as vol
 
@@ -18,7 +19,6 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.SENSOR]
 
-from typing import TypeAlias
 ConsumersEnergyConfigEntry: TypeAlias = ConfigEntry[ConsumersEnergyCoordinator]
 
 
@@ -98,6 +98,8 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: ConsumersEnergyConfigEntry
 ) -> bool:
     """Unload the config entry."""
-    hass.services.async_remove(DOMAIN, "refresh_data")
-    hass.services.async_remove(DOMAIN, "trigger_collection")
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.services.async_remove(DOMAIN, "refresh_data")
+        hass.services.async_remove(DOMAIN, "trigger_collection")
+    return unload_ok
